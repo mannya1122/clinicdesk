@@ -1,0 +1,769 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0"/>
+<title>ClinicDesk</title>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+body{font-family:'Inter',system-ui,sans-serif;background:#F0FDFA;min-height:100vh;-webkit-font-smoothing:antialiased}
+button{cursor:pointer;font-family:inherit}
+input,select,textarea{font-family:inherit;outline:none}
+input:focus,select:focus{border-color:#0D9488!important;box-shadow:0 0 0 3px rgba(13,148,136,0.15)!important}
+::-webkit-scrollbar{width:5px;height:5px}
+::-webkit-scrollbar-thumb{background:#CBD5E1;border-radius:3px}
+::-webkit-scrollbar-track{background:transparent}
+@keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:0.4;transform:scale(0.85)}}
+@keyframes slideDown{from{opacity:0;transform:translateY(-10px)}to{opacity:1;transform:translateY(0)}}
+@keyframes slideUp{from{opacity:0;transform:translateY(20px)}to{opacity:1;transform:translateY(0)}}
+@keyframes fadeIn{from{opacity:0}to{opacity:1}}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes toastIn{from{opacity:0;transform:translateX(40px)}to{opacity:1;transform:translateX(0)}}
+@keyframes shimmer{0%{background-position:-200px 0}100%{background-position:200px 0}}
+.spinner{width:18px;height:18px;border:2.5px solid rgba(255,255,255,0.3);border-top-color:#fff;border-radius:50%;animation:spin 0.7s linear infinite;display:inline-block}
+.skeleton{background:linear-gradient(90deg,#E2E8F0 25%,#F1F5F9 50%,#E2E8F0 75%);background-size:400px 100%;animation:shimmer 1.4s infinite}
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel">
+const {useState,useEffect,useCallback,useRef,useMemo}=React;
+
+// ═══════════════════════════════════════════════════════════════════
+// CONFIG — replace these after setting up Google Cloud
+// ═══════════════════════════════════════════════════════════════════
+const DEFAULT_CONFIG = {
+  clientId: "",
+  calendarId: "primary",
+  doctorName: "Dr. Shreeyash Sharma",
+  clinicName: "My Clinic",
+  slotDuration: 30, // minutes
+  morningStart: 9, morningEnd: 13,
+  eveningStart: 17, eveningEnd: 20,
+};
+
+// ═══════════════════════════════════════════════════════════════════
+// HELPERS
+// ═══════════════════════════════════════════════════════════════════
+const PAD = n => String(n).padStart(2,"0");
+const fmtTime = (h,m) => { const ap=h>=12?"PM":"AM"; const hr=h%12||12; return `${hr}:${PAD(m)} ${ap}`; };
+const todayStr = () => new Date().toISOString().slice(0,10);
+const nowMins = () => { const d=new Date(); return d.getHours()*60+d.getMinutes(); };
+const slotMins = s => s.hour*60+s.minute;
+const fmtDateLabel = str => { const d=new Date(str+"T00:00:00"); return d.toLocaleDateString("en-IN",{weekday:"short",day:"numeric",month:"short"}); };
+const STORAGE_KEY = "clinicdesk_config_v1";
+const LOCAL_KEY   = "clinicdesk_local_v1";
+
+const loadConfig = () => { try{ const r=localStorage.getItem(STORAGE_KEY); return r?{...DEFAULT_CONFIG,...JSON.parse(r)}:DEFAULT_CONFIG; }catch{ return DEFAULT_CONFIG; } };
+const saveConfig = c => { try{ localStorage.setItem(STORAGE_KEY,JSON.stringify(c)); }catch{} };
+const loadLocal  = () => { try{ const r=localStorage.getItem(LOCAL_KEY); return r?JSON.parse(r):{}; }catch{ return {}; } };
+const saveLocal  = d => { try{ localStorage.setItem(LOCAL_KEY,JSON.stringify(d)); }catch{} };
+
+const generateSlots = (cfg, date) => {
+  const slots=[]; let n=1;
+  const ranges=[[cfg.morningStart,cfg.morningEnd],[cfg.eveningStart,cfg.eveningEnd]];
+  for(const [s,e] of ranges){
+    for(let h=s;h<e;h++){
+      for(let m=0;m<60;m+=cfg.slotDuration){
+        slots.push({localId:`slot-${date}-${PAD(h)}${PAD(m)}`,date,hour:h,minute:m,slotNum:n++,gcalEventId:null,status:"available",patientName:"",patientPhone:""});
+      }
+    }
+  }
+  return slots;
+};
+
+// ═══════════════════════════════════════════════════════════════════
+// GOOGLE CALENDAR API
+// ═══════════════════════════════════════════════════════════════════
+let gapi_token = null;
+
+const gcal = {
+  signIn: async (clientId) => {
+    return new Promise((resolve,reject)=>{
+      if(!clientId){ reject(new Error("No Client ID configured")); return; }
+      const params = new URLSearchParams({
+        client_id: clientId,
+        redirect_uri: window.location.href.split("?")[0].split("#")[0],
+        response_type: "token",
+        scope: "https://www.googleapis.com/auth/calendar",
+        prompt: "consent",
+      });
+      const url = `https://accounts.google.com/o/oauth2/v2/auth?${params}`;
+      const popup = window.open(url,"gcal_auth","width=500,height=600,left=200,top=100");
+      if(!popup){ reject(new Error("Popup blocked — allow popups for this page")); return; }
+      const check = setInterval(()=>{
+        try{
+          if(popup.location.href.includes(window.location.origin)){
+            const hash = popup.location.hash.slice(1);
+            const p = new URLSearchParams(hash);
+            const token = p.get("access_token");
+            clearInterval(check); popup.close();
+            if(token){ gapi_token=token; resolve(token); }
+            else reject(new Error("Auth failed — no token received"));
+          }
+        }catch(e){}
+        if(popup.closed){ clearInterval(check); reject(new Error("Auth window closed")); }
+      },400);
+    });
+  },
+
+  headers: () => ({
+    "Authorization": `Bearer ${gapi_token}`,
+    "Content-Type": "application/json",
+  }),
+
+  listEvents: async (calendarId, dateStr) => {
+    const start = `${dateStr}T00:00:00Z`;
+    const end   = `${dateStr}T23:59:59Z`;
+    const url = `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events?timeMin=${start}&timeMax=${end}&singleEvents=true&orderBy=startTime&q=ClinicDesk`;
+    const res = await fetch(url,{headers:gcal.headers()});
+    if(!res.ok) throw new Error(`Calendar read failed: ${res.status}`);
+    const data = await res.json();
+    return data.items||[];
+  },
+
+  createEvent: async (calendarId, slot, patientName, patientPhone, cfg) => {
+    const startDt = new Date(`${slot.date}T${PAD(slot.hour)}:${PAD(slot.minute)}:00`);
+    const endDt   = new Date(startDt.getTime() + cfg.slotDuration*60000);
+    const body = {
+      summary: `[ClinicDesk] ${patientName}`,
+      description: `Patient: ${patientName}\nPhone: ${patientPhone||"—"}\nSlot #${slot.slotNum}\nBooked via ClinicDesk`,
+      start:{ dateTime: startDt.toISOString(), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone },
+      end:{   dateTime: endDt.toISOString(),   timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone },
+      colorId: "5",
+      reminders:{ useDefault:false, overrides:[{method:"popup",minutes:30},{method:"popup",minutes:10}] },
+    };
+    const res = await fetch(`https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events`,{method:"POST",headers:gcal.headers(),body:JSON.stringify(body)});
+    if(!res.ok) throw new Error(`Create failed: ${res.status}`);
+    return await res.json();
+  },
+
+  deleteEvent: async (calendarId, eventId) => {
+    const res = await fetch(`https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calendarId)}/events/${eventId}`,{method:"DELETE",headers:gcal.headers()});
+    if(!res.ok && res.status!==410) throw new Error(`Delete failed: ${res.status}`);
+  },
+};
+
+// ═══════════════════════════════════════════════════════════════════
+// HOOKS
+// ═══════════════════════════════════════════════════════════════════
+function useToasts(){
+  const [toasts,setToasts]=useState([]);
+  const add=useCallback((msg,type="info",detail="")=>{
+    const id=Date.now()+Math.random();
+    setToasts(t=>[...t,{id,msg,type,detail}]);
+    setTimeout(()=>setToasts(t=>t.filter(x=>x.id!==id)),5000);
+  },[]);
+  const remove=useCallback(id=>setToasts(t=>t.filter(x=>x.id!==id)),[]);
+  return{toasts,add,remove};
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// COMPONENTS
+// ═══════════════════════════════════════════════════════════════════
+
+// ── Toasts ──
+function ToastStack({toasts,remove}){
+  if(!toasts.length) return null;
+  const cfg={success:{bg:"#059669",icon:"✅"},error:{bg:"#DC2626",icon:"🚨"},warning:{bg:"#D97706",icon:"⚠️"},info:{bg:"#0D9488",icon:"ℹ️"},gcal:{bg:"#1a73e8",icon:"📅"}};
+  return(
+    <div style={{position:"fixed",bottom:20,right:16,zIndex:300,display:"flex",flexDirection:"column",gap:8,maxWidth:320,alignItems:"flex-end"}}>
+      {toasts.map(t=>{
+        const c=cfg[t.type]||cfg.info;
+        return(
+          <div key={t.id} onClick={()=>remove(t.id)} style={{background:c.bg,color:"#fff",padding:"12px 16px",borderRadius:12,fontSize:13,fontWeight:500,boxShadow:"0 8px 24px rgba(0,0,0,0.18)",animation:"toastIn 0.3s ease",cursor:"pointer",maxWidth:320}}>
+            <div style={{display:"flex",alignItems:"center",gap:8}}><span>{c.icon}</span><span style={{fontWeight:600}}>{t.msg}</span></div>
+            {t.detail&&<div style={{fontSize:11,opacity:0.85,marginTop:3,marginLeft:24}}>{t.detail}</div>}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+// ── Slot Arc ──
+function SlotArc({slots,size=130}){
+  const total=slots.length; if(!total) return null;
+  const booked=slots.filter(s=>s.status==="booked").length;
+  const blocked=slots.filter(s=>s.status==="blocked").length;
+  const avail=total-booked-blocked;
+  const R=size*0.38,CX=size/2,CY=size/2,SW=size*0.083;
+  const circ=2*Math.PI*R;
+  const arc=(val,off)=>({strokeDasharray:`${(val/total)*circ} ${circ}`,strokeDashoffset:-(off/total)*circ});
+  return(
+    <div style={{display:"flex",alignItems:"center",gap:18}}>
+      <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`}>
+        <circle cx={CX} cy={CY} r={R} fill="none" stroke="#E2E8F0" strokeWidth={SW}/>
+        <circle cx={CX} cy={CY} r={R} fill="none" stroke="#0D9488" strokeWidth={SW} strokeLinecap="butt" style={arc(avail,booked)} transform={`rotate(-90 ${CX} ${CY})`}/>
+        <circle cx={CX} cy={CY} r={R} fill="none" stroke="#F59E0B" strokeWidth={SW} strokeLinecap="butt" style={arc(booked,0)} transform={`rotate(-90 ${CX} ${CY})`}/>
+        <circle cx={CX} cy={CY} r={R} fill="none" stroke="#E2E8F0" strokeWidth={SW} strokeLinecap="butt" style={arc(blocked,booked+avail)} transform={`rotate(-90 ${CX} ${CY})`}/>
+        <text x={CX} y={CY-4} textAnchor="middle" fontSize={size*0.16} fontWeight={800} fill="#0F172A">{avail}</text>
+        <text x={CX} y={CY+size*0.1} textAnchor="middle" fontSize={size*0.075} fill="#94A3B8">free</text>
+      </svg>
+      <div style={{display:"flex",flexDirection:"column",gap:7}}>
+        {[{c:"#0D9488",l:"Available",n:avail},{c:"#F59E0B",l:"Booked",n:booked},{c:"#E2E8F0",l:"Blocked",n:blocked}].map(({c,l,n})=>(
+          <div key={l} style={{display:"flex",alignItems:"center",gap:8}}>
+            <div style={{width:9,height:9,borderRadius:"50%",background:c,border:"1.5px solid #E2E8F0"}}/>
+            <span style={{fontSize:12,color:"#64748B"}}>{l}</span>
+            <span style={{fontSize:13,fontWeight:700,color:"#0F172A",marginLeft:"auto",minWidth:18}}>{n}</span>
+          </div>
+        ))}
+        <div style={{borderTop:"1px solid #F1F5F9",paddingTop:5,fontSize:11,color:"#94A3B8"}}>{total?Math.round((booked/total)*100):0}% occupied</div>
+      </div>
+    </div>
+  );
+}
+
+// ── Slot Card ──
+function SlotCard({slot,onBook,onBlock,onCancel,isDoctor,currentMins,gcalReady,syncing}){
+  const mins=slotMins(slot);
+  const isPast=slot.date===todayStr()&&mins<currentMins;
+  const isNow=slot.date===todayStr()&&Math.abs(mins-currentMins)<30&&!isPast;
+  const isSyncing=syncing===slot.localId;
+
+  const colors={
+    booked:{bg:"#FFFBEB",border:"#FCD34D",text:"#92400E"},
+    blocked:{bg:"#F8FAFC",border:"#E2E8F0",text:"#94A3B8"},
+    available:{bg:"#fff",border:isNow?"#0D9488":"#E2E8F0",text:"#0D9488"},
+  };
+  const col=colors[slot.status]||colors.available;
+
+  return(
+    <div style={{background:col.bg,border:`1.5px solid ${col.border}`,borderRadius:12,padding:"11px 13px",position:"relative",boxShadow:isNow?"0 0 0 3px rgba(13,148,136,0.15)":"0 1px 3px rgba(0,0,0,0.04)",opacity:isPast&&slot.status==="available"?0.45:1,transition:"box-shadow 0.2s,opacity 0.2s"}}>
+      {isNow&&<div style={{position:"absolute",top:7,right:8,width:7,height:7,borderRadius:"50%",background:"#0D9488",animation:"pulse 1.5s infinite"}}/>}
+      {isSyncing&&<div style={{position:"absolute",top:7,right:8}}><div className="spinner" style={{width:12,height:12,borderColor:"rgba(13,148,136,0.3)",borderTopColor:"#0D9488"}}/></div>}
+      {slot.gcalEventId&&!isSyncing&&<div style={{position:"absolute",top:7,right:8,fontSize:10,color:"#1a73e8"}} title="Synced to Google Calendar">📅</div>}
+
+      <div style={{fontSize:13,fontWeight:700,color:"#0F172A",letterSpacing:-0.3}}>{fmtTime(slot.hour,slot.minute)}</div>
+      <div style={{fontSize:10,color:"#CBD5E1",marginBottom:5,fontFamily:"monospace"}}>#{slot.slotNum}</div>
+
+      {slot.status==="booked"&&(
+        <div style={{fontSize:12,fontWeight:600,color:col.text,lineHeight:1.4}}>
+          {slot.patientName}
+          {slot.patientPhone&&<div style={{fontSize:11,fontWeight:400,color:"#B45309",marginTop:1}}>{slot.patientPhone}</div>}
+        </div>
+      )}
+      {slot.status==="blocked"&&<div style={{fontSize:12,color:col.text}}>Unavailable</div>}
+      {slot.status==="available"&&!isPast&&<div style={{fontSize:12,color:col.text,fontWeight:600}}>Open</div>}
+      {slot.status==="available"&&isPast&&<div style={{fontSize:11,color:"#CBD5E1"}}>Past</div>}
+
+      <div style={{display:"flex",gap:5,marginTop:8,flexWrap:"wrap"}}>
+        {slot.status==="available"&&!isPast&&(
+          <button onClick={()=>onBook(slot)} disabled={isSyncing} style={{fontSize:11,fontWeight:600,padding:"4px 11px",borderRadius:7,border:"none",background:"#0D9488",color:"#fff",opacity:isSyncing?0.6:1}}>
+            {isSyncing?"…":"Book"}
+          </button>
+        )}
+        {slot.status==="booked"&&(
+          <button onClick={()=>onCancel(slot)} disabled={isSyncing} style={{fontSize:11,fontWeight:600,padding:"4px 11px",borderRadius:7,border:"none",background:"#F43F5E",color:"#fff",opacity:isSyncing?0.6:1}}>
+            {isSyncing?"…":"Cancel"}
+          </button>
+        )}
+        {isDoctor&&slot.status==="available"&&!isPast&&(
+          <button onClick={()=>onBlock(slot)} style={{fontSize:11,fontWeight:600,padding:"4px 9px",borderRadius:7,border:"1.5px solid #E2E8F0",background:"#fff",color:"#94A3B8"}}>Block</button>
+        )}
+        {isDoctor&&slot.status==="blocked"&&(
+          <button onClick={()=>onCancel(slot)} style={{fontSize:11,fontWeight:600,padding:"4px 9px",borderRadius:7,border:"none",background:"#0D9488",color:"#fff"}}>Unblock</button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ── Booking Modal ──
+function BookingModal({slot,onConfirm,onClose,gcalReady,loading}){
+  const [name,setName]=useState("");
+  const [phone,setPhone]=useState("");
+  const IS={width:"100%",padding:"10px 13px",borderRadius:9,border:"1.5px solid #E2E8F0",fontSize:14,color:"#0F172A",marginBottom:14,display:"block",transition:"all 0.2s"};
+  const LS={display:"block",fontSize:12,fontWeight:600,color:"#475569",marginBottom:5};
+  return(
+    <div style={{position:"fixed",inset:0,background:"rgba(15,23,42,0.5)",display:"flex",alignItems:"flex-end",justifyContent:"center",zIndex:200,padding:"0 0 0 0"}} onClick={e=>e.target===e.currentTarget&&onClose()}>
+      <div style={{background:"#fff",borderRadius:"20px 20px 0 0",padding:28,width:"100%",maxWidth:480,boxShadow:"0 -20px 60px rgba(0,0,0,0.2)",animation:"slideUp 0.3s ease",paddingBottom:40}}>
+        <div style={{width:36,height:4,background:"#E2E8F0",borderRadius:2,margin:"0 auto 20px"}}/>
+        <div style={{fontSize:18,fontWeight:800,color:"#0F172A",marginBottom:3}}>Book Appointment</div>
+        <div style={{fontSize:13,color:"#64748B",marginBottom:20,display:"flex",alignItems:"center",gap:6}}>
+          <span>📅</span>{slot.date} · {fmtTime(slot.hour,slot.minute)} · Slot #{slot.slotNum}
+          {gcalReady&&<span style={{marginLeft:4,fontSize:11,background:"#EFF6FF",color:"#1a73e8",padding:"2px 7px",borderRadius:10,fontWeight:600}}>📅 Syncs to Google</span>}
+        </div>
+        <label style={LS}>Patient Name *</label>
+        <input value={name} onChange={e=>setName(e.target.value)} placeholder="Full name" style={IS} autoFocus/>
+        <label style={LS}>Phone Number</label>
+        <input value={phone} onChange={e=>setPhone(e.target.value)} placeholder="+91 XXXXXXXXXX" style={IS} type="tel"/>
+        <div style={{display:"flex",gap:10,marginTop:4}}>
+          <button onClick={onClose} style={{flex:1,padding:"12px 0",borderRadius:10,border:"none",background:"#F1F5F9",color:"#475569",fontWeight:600,fontSize:14}}>Cancel</button>
+          <button onClick={()=>name.trim()&&onConfirm(name.trim(),phone.trim())} disabled={!name.trim()||loading}
+            style={{flex:2,padding:"12px 0",borderRadius:10,border:"none",background:name.trim()&&!loading?"#0D9488":"#94A3B8",color:"#fff",fontWeight:700,fontSize:14,display:"flex",alignItems:"center",justifyContent:"center",gap:8}}>
+            {loading?<><div className="spinner"/>Saving…</>:"Confirm Booking"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Settings Panel ──
+function SettingsPanel({cfg,onSave,onClose,gcalReady,onSignIn,signingIn}){
+  const [form,setForm]=useState({...cfg});
+  const set=(k,v)=>setForm(f=>({...f,[k]:v}));
+  const IS={width:"100%",padding:"9px 12px",borderRadius:9,border:"1.5px solid #E2E8F0",fontSize:14,color:"#0F172A",marginBottom:12};
+  const LS={display:"block",fontSize:12,fontWeight:600,color:"#475569",marginBottom:5};
+  return(
+    <div style={{position:"fixed",inset:0,background:"rgba(15,23,42,0.5)",display:"flex",alignItems:"flex-end",justifyContent:"center",zIndex:200}} onClick={e=>e.target===e.currentTarget&&onClose()}>
+      <div style={{background:"#fff",borderRadius:"20px 20px 0 0",padding:24,width:"100%",maxWidth:500,maxHeight:"85vh",overflowY:"auto",animation:"slideUp 0.3s ease",paddingBottom:40}}>
+        <div style={{width:36,height:4,background:"#E2E8F0",borderRadius:2,margin:"0 auto 20px"}}/>
+        <div style={{fontSize:17,fontWeight:800,color:"#0F172A",marginBottom:20}}>⚙️ Clinic Settings</div>
+
+        <div style={{background:"#F0F9FF",border:"1px solid #BAE6FD",borderRadius:12,padding:16,marginBottom:20}}>
+          <div style={{fontSize:13,fontWeight:700,color:"#0369A1",marginBottom:8}}>📅 Google Calendar Sync</div>
+          {gcalReady?(
+            <div style={{display:"flex",alignItems:"center",gap:10}}>
+              <div style={{width:9,height:9,borderRadius:"50%",background:"#22C55E"}}/>
+              <span style={{fontSize:13,color:"#166534",fontWeight:600}}>Connected — appointments sync automatically</span>
+            </div>
+          ):(
+            <>
+              <div style={{fontSize:12,color:"#475569",marginBottom:10,lineHeight:1.6}}>
+                Enter your Google OAuth Client ID to enable two-way sync with Google Calendar. Patients' bookings appear as calendar events with 30 & 10 minute reminders.
+              </div>
+              <label style={LS}>Google OAuth Client ID</label>
+              <input value={form.clientId} onChange={e=>set("clientId",e.target.value)} placeholder="xxxx.apps.googleusercontent.com" style={{...IS,marginBottom:10,fontFamily:"monospace",fontSize:12}}/>
+              <button onClick={()=>onSignIn(form.clientId)} disabled={!form.clientId.trim()||signingIn}
+                style={{width:"100%",padding:"10px",borderRadius:9,border:"none",background:form.clientId.trim()?"#1a73e8":"#94A3B8",color:"#fff",fontWeight:700,fontSize:13,display:"flex",alignItems:"center",justifyContent:"center",gap:8}}>
+                {signingIn?<><div className="spinner"/>Connecting…</>:"🔐 Connect Google Account"}
+              </button>
+            </>
+          )}
+        </div>
+
+        <label style={LS}>Clinic Name</label>
+        <input value={form.clinicName} onChange={e=>set("clinicName",e.target.value)} style={IS}/>
+        <label style={LS}>Doctor Name</label>
+        <input value={form.doctorName} onChange={e=>set("doctorName",e.target.value)} style={IS}/>
+        <label style={LS}>Google Calendar ID (leave "primary" for main calendar)</label>
+        <input value={form.calendarId} onChange={e=>set("calendarId",e.target.value)} style={IS} placeholder="primary"/>
+        <label style={LS}>Slot Duration (minutes)</label>
+        <select value={form.slotDuration} onChange={e=>set("slotDuration",Number(e.target.value))} style={IS}>
+          {[15,20,30,45,60].map(v=><option key={v} value={v}>{v} min</option>)}
+        </select>
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10}}>
+          <div><label style={LS}>Morning Start (hr)</label><input type="number" min={6} max={12} value={form.morningStart} onChange={e=>set("morningStart",Number(e.target.value))} style={IS}/></div>
+          <div><label style={LS}>Morning End (hr)</label><input type="number" min={10} max={14} value={form.morningEnd} onChange={e=>set("morningEnd",Number(e.target.value))} style={IS}/></div>
+          <div><label style={LS}>Evening Start (hr)</label><input type="number" min={14} max={18} value={form.eveningStart} onChange={e=>set("eveningStart",Number(e.target.value))} style={IS}/></div>
+          <div><label style={LS}>Evening End (hr)</label><input type="number" min={17} max={22} value={form.eveningEnd} onChange={e=>set("eveningEnd",Number(e.target.value))} style={IS}/></div>
+        </div>
+        <div style={{display:"flex",gap:10,marginTop:8}}>
+          <button onClick={onClose} style={{flex:1,padding:"12px 0",borderRadius:10,border:"none",background:"#F1F5F9",color:"#475569",fontWeight:600,fontSize:14}}>Close</button>
+          <button onClick={()=>{saveConfig(form);onSave(form);onClose();}} style={{flex:2,padding:"12px 0",borderRadius:10,border:"none",background:"#0D9488",color:"#fff",fontWeight:700,fontSize:14}}>Save Settings</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Setup Guide Modal ──
+function SetupGuide({onClose}){
+  const steps=[
+    {n:1,title:"Go to Google Cloud Console",detail:"Visit console.cloud.google.com — sign in with your Gmail"},
+    {n:2,title:"Create a new project",detail:'Click "New Project" → name it "ClinicDesk" → Create'},
+    {n:3,title:"Enable Google Calendar API",detail:"APIs & Services → Library → search \"Google Calendar API\" → Enable"},
+    {n:4,title:"Create OAuth Credentials",detail:"APIs & Services → Credentials → Create Credentials → OAuth Client ID → Web Application"},
+    {n:5,title:"Add your app URL",detail:`Under "Authorised JavaScript origins" add: ${window.location.origin}`},
+    {n:6,title:"Copy your Client ID",detail:"Copy the long ID ending in .apps.googleusercontent.com"},
+    {n:7,title:"Paste in Settings",detail:"Open ⚙️ Settings in ClinicDesk → paste Client ID → Connect Google Account"},
+  ];
+  return(
+    <div style={{position:"fixed",inset:0,background:"rgba(15,23,42,0.55)",display:"flex",alignItems:"center",justifyContent:"center",zIndex:300,padding:16}} onClick={e=>e.target===e.currentTarget&&onClose()}>
+      <div style={{background:"#fff",borderRadius:20,padding:24,width:"100%",maxWidth:480,maxHeight:"85vh",overflowY:"auto",animation:"slideUp 0.3s ease"}}>
+        <div style={{fontSize:18,fontWeight:800,color:"#0F172A",marginBottom:4}}>📅 Google Calendar Setup</div>
+        <div style={{fontSize:13,color:"#64748B",marginBottom:20}}>One-time 5-minute setup. Free forever.</div>
+        {steps.map(s=>(
+          <div key={s.n} style={{display:"flex",gap:12,marginBottom:16,alignItems:"flex-start"}}>
+            <div style={{width:28,height:28,borderRadius:"50%",background:"#0D9488",color:"#fff",fontWeight:800,fontSize:13,display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0}}>{s.n}</div>
+            <div>
+              <div style={{fontSize:13,fontWeight:700,color:"#0F172A",marginBottom:2}}>{s.title}</div>
+              <div style={{fontSize:12,color:"#64748B",lineHeight:1.5}}>{s.detail}</div>
+            </div>
+          </div>
+        ))}
+        <div style={{background:"#F0FDF4",border:"1px solid #86EFAC",borderRadius:10,padding:12,fontSize:12,color:"#166534",marginBottom:16,lineHeight:1.6}}>
+          💡 <strong>Tip:</strong> All appointments will appear in your regular Google Calendar app with 30 & 10 min reminders — no extra setup needed.
+        </div>
+        <button onClick={onClose} style={{width:"100%",padding:"12px",borderRadius:10,border:"none",background:"#0D9488",color:"#fff",fontWeight:700,fontSize:14}}>Got it, close guide</button>
+      </div>
+    </div>
+  );
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// MAIN APP
+// ═══════════════════════════════════════════════════════════════════
+function App(){
+  const [cfg,setCfg]=useState(loadConfig);
+  const [mode,setMode]=useState("patient");
+  const [selectedDate,setSelectedDate]=useState(todayStr());
+  const [localSlots,setLocalSlots]=useState(loadLocal);  // key: date → array
+  const [bookingSlot,setBookingSlot]=useState(null);
+  const [bookingLoading,setBookingLoading]=useState(false);
+  const [activeTab,setActiveTab]=useState("slots");
+  const [showSettings,setShowSettings]=useState(false);
+  const [showGuide,setShowGuide]=useState(false);
+  const [gcalReady,setGcalReady]=useState(false);
+  const [signingIn,setSigningIn]=useState(false);
+  const [syncingSlot,setSyncingSlot]=useState(null);
+  const [loadingDate,setLoadingDate]=useState(false);
+  const [currentMins,setCurrentMins]=useState(nowMins());
+  const {toasts,add:toast,remove:removeToast}=useToasts();
+
+  useEffect(()=>{const t=setInterval(()=>setCurrentMins(nowMins()),30000);return()=>clearInterval(t)},[]);
+  useEffect(()=>saveLocal(localSlots),[localSlots]);
+
+  // Get or generate slots for a date
+  const getSlotsForDate = useCallback((date)=>{
+    if(localSlots[date]) return localSlots[date];
+    const fresh=generateSlots(cfg,date);
+    setLocalSlots(s=>({...s,[date]:fresh}));
+    return fresh;
+  },[localSlots,cfg]);
+
+  // Sync from Google Calendar for a date
+  const syncFromGcal = useCallback(async(date)=>{
+    if(!gcalReady) return;
+    setLoadingDate(true);
+    try{
+      const events=await gcal.listEvents(cfg.calendarId,date);
+      setLocalSlots(prev=>{
+        const base=prev[date]||generateSlots(cfg,date);
+        // Reset all then re-apply from gcal
+        const reset=base.map(s=>({...s,status:"available",patientName:"",patientPhone:"",gcalEventId:null}));
+        for(const ev of events){
+          const start=new Date(ev.start.dateTime||ev.start.date);
+          const h=start.getHours(),m=start.getMinutes();
+          const idx=reset.findIndex(s=>s.hour===h&&s.minute===m);
+          if(idx>=0&&ev.status!=="cancelled"){
+            const lines=ev.description?.split("\n")||[];
+            const pName=ev.summary.replace("[ClinicDesk] ","").trim();
+            const pPhone=lines.find(l=>l.startsWith("Phone:"))?.replace("Phone:","").trim()||"";
+            reset[idx]={...reset[idx],status:"booked",patientName:pName,patientPhone:pPhone,gcalEventId:ev.id};
+          }
+        }
+        return{...prev,[date]:reset};
+      });
+    }catch(e){
+      toast("Sync failed: "+e.message,"error");
+    }
+    setLoadingDate(false);
+  },[gcalReady,cfg]);
+
+  // When date changes & gcal connected, sync
+  useEffect(()=>{ if(gcalReady) syncFromGcal(selectedDate); },[selectedDate,gcalReady]);
+
+  const currentSlots=getSlotsForDate(selectedDate);
+  const morning=currentSlots.filter(s=>s.hour<cfg.morningEnd);
+  const evening=currentSlots.filter(s=>s.hour>=cfg.eveningStart);
+  const booked=currentSlots.filter(s=>s.status==="booked");
+  const available=currentSlots.filter(s=>s.status==="available");
+  const upcoming=booked.filter(s=>slotMins(s)>=currentMins&&s.date===todayStr());
+  const allBookings=Object.values(localSlots).flat().filter(s=>s.status==="booked").sort((a,b)=>a.date.localeCompare(b.date)||slotMins(a)-slotMins(b));
+
+  const updateSlot=(date,updated)=>{
+    setLocalSlots(prev=>({
+      ...prev,
+      [date]:(prev[date]||generateSlots(cfg,date)).map(s=>s.localId===updated.localId?updated:s)
+    }));
+  };
+
+  // Sign in to Google
+  const handleSignIn = async(clientId)=>{
+    setSigningIn(true);
+    try{
+      await gcal.signIn(clientId||cfg.clientId);
+      setGcalReady(true);
+      const newCfg={...cfg,clientId:clientId||cfg.clientId};
+      setCfg(newCfg); saveConfig(newCfg);
+      toast("Google Calendar connected!","gcal","Appointments will sync automatically");
+      setShowSettings(false);
+      syncFromGcal(selectedDate);
+    }catch(e){
+      toast("Google sign-in failed","error",e.message);
+    }
+    setSigningIn(false);
+  };
+
+  // Book a slot
+  const handleConfirmBook=async(name,phone)=>{
+    setBookingLoading(true);
+    const slot=bookingSlot;
+    let gcalEventId=null;
+    if(gcalReady){
+      setSyncingSlot(slot.localId);
+      try{
+        const ev=await gcal.createEvent(cfg.calendarId,slot,name,phone,cfg);
+        gcalEventId=ev.id;
+        toast(`Booked & saved to Google Calendar`,"gcal",`${name} · ${fmtTime(slot.hour,slot.minute)}`);
+      }catch(e){
+        toast("Booked locally (Google sync failed)","warning",e.message);
+      }
+    } else {
+      toast(`Appointment confirmed`,"success",`${name} · ${fmtTime(slot.hour,slot.minute)}`);
+    }
+    updateSlot(slot.date,{...slot,status:"booked",patientName:name,patientPhone:phone,bookedAt:new Date().toISOString(),gcalEventId});
+    setSyncingSlot(null);
+    setBookingLoading(false);
+    setBookingSlot(null);
+  };
+
+  // Cancel / unblock
+  const handleCancel=async(slot)=>{
+    if(slot.status==="booked"&&slot.gcalEventId&&gcalReady){
+      setSyncingSlot(slot.localId);
+      try{
+        await gcal.deleteEvent(cfg.calendarId,slot.gcalEventId);
+        toast(`Cancelled & removed from Google Calendar`,"info",slot.patientName);
+      }catch(e){
+        toast("Cancelled locally (Google sync failed)","warning",e.message);
+      }
+      setSyncingSlot(null);
+    } else if(slot.status==="booked"){
+      toast(`Appointment cancelled`,"info",slot.patientName);
+    }
+    updateSlot(slot.date,{...slot,status:"available",patientName:"",patientPhone:"",bookedAt:null,gcalEventId:null});
+  };
+
+  const handleBlock=slot=>{
+    updateSlot(slot.date,{...slot,status:"blocked"});
+    toast(`Slot blocked`,"warning",fmtTime(slot.hour,slot.minute));
+  };
+
+  const dates=Array.from({length:7},(_,i)=>{const d=new Date();d.setDate(d.getDate()+i);return d.toISOString().slice(0,10)});
+
+  // ── UI ──────────────────────────────────────────────────────────
+  const headerH=58;
+
+  return(
+    <div style={{minHeight:"100vh",background:"#F0FDFA"}}>
+      <ToastStack toasts={toasts} remove={removeToast}/>
+      {bookingSlot&&<BookingModal slot={bookingSlot} onConfirm={handleConfirmBook} onClose={()=>setBookingSlot(null)} gcalReady={gcalReady} loading={bookingLoading}/>}
+      {showSettings&&<SettingsPanel cfg={cfg} onSave={c=>{setCfg(c);setLocalSlots({});}} onClose={()=>setShowSettings(false)} gcalReady={gcalReady} onSignIn={handleSignIn} signingIn={signingIn}/>}
+      {showGuide&&<SetupGuide onClose={()=>setShowGuide(false)}/>}
+
+      {/* ── Header ── */}
+      <header style={{background:"linear-gradient(135deg,#0D9488 0%,#0F766E 100%)",height:headerH,display:"flex",alignItems:"center",padding:"0 16px",gap:12,position:"sticky",top:0,zIndex:50,boxShadow:"0 2px 16px rgba(13,148,136,0.3)"}}>
+        <div style={{display:"flex",flexDirection:"column"}}>
+          <div style={{fontSize:17,fontWeight:900,color:"#fff",letterSpacing:-0.5,lineHeight:1}}>🏥 ClinicDesk</div>
+          <div style={{fontSize:10,color:"rgba(255,255,255,0.7)",fontWeight:500,letterSpacing:0.3}}>{cfg.clinicName}</div>
+        </div>
+        <div style={{flex:1}}/>
+
+        {/* GCal status dot */}
+        <div onClick={()=>gcalReady?null:setShowGuide(true)} style={{display:"flex",alignItems:"center",gap:5,background:"rgba(255,255,255,0.15)",padding:"5px 10px",borderRadius:20,cursor:gcalReady?"default":"pointer"}} title={gcalReady?"Google Calendar connected":"Click for setup guide"}>
+          <div style={{width:7,height:7,borderRadius:"50%",background:gcalReady?"#4ADE80":"#FCD34D"}}/>
+          <span style={{fontSize:11,color:"#fff",fontWeight:600}}>{gcalReady?"GCal Synced":"GCal Off"}</span>
+        </div>
+
+        {upcoming.length>0&&(
+          <div style={{background:"#F59E0B",color:"#fff",fontSize:11,fontWeight:700,padding:"5px 10px",borderRadius:20,display:"flex",alignItems:"center",gap:4}}>
+            🔔 {upcoming.length}
+          </div>
+        )}
+
+        <div style={{background:"rgba(255,255,255,0.15)",borderRadius:9,padding:3,display:"flex",gap:1}}>
+          {["patient","doctor"].map(m=>(
+            <button key={m} onClick={()=>setMode(m)} style={{padding:"5px 11px",borderRadius:7,border:"none",fontSize:11,fontWeight:700,background:mode===m?"#fff":"transparent",color:mode===m?"#0D9488":"rgba(255,255,255,0.85)",transition:"all 0.2s"}}>
+              {m==="patient"?"👤":"👨‍⚕️"}
+            </button>
+          ))}
+        </div>
+        <button onClick={()=>setShowSettings(true)} style={{background:"rgba(255,255,255,0.15)",border:"none",color:"#fff",fontSize:16,padding:"6px 9px",borderRadius:9}}>⚙️</button>
+      </header>
+
+      {/* ── Doctor info bar ── */}
+      <div style={{background:"#fff",borderBottom:"1px solid #F1F5F9",padding:"10px 16px",display:"flex",alignItems:"center",gap:12}}>
+        <div style={{width:38,height:38,borderRadius:10,background:"linear-gradient(135deg,#0D9488,#0F766E)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:12,fontWeight:800,color:"#fff",flexShrink:0}}>
+          {cfg.doctorName.split(" ").filter(w=>w.startsWith("Dr.")?false:true).map(w=>w[0]).join("").slice(0,2).toUpperCase()}
+        </div>
+        <div style={{flex:1}}>
+          <div style={{fontSize:14,fontWeight:700,color:"#0F172A"}}>{cfg.doctorName}</div>
+          <div style={{fontSize:11,color:"#94A3B8"}}>{available.length} slots free · {booked.length} booked</div>
+        </div>
+        <div style={{textAlign:"right"}}>
+          <div style={{fontSize:22,fontWeight:900,color:"#0D9488",lineHeight:1}}>{available.length}</div>
+          <div style={{fontSize:10,color:"#94A3B8"}}>available</div>
+        </div>
+      </div>
+
+      {/* ── Bottom Tab Bar ── */}
+      <div style={{position:"fixed",bottom:0,left:0,right:0,background:"#fff",borderTop:"1px solid #F1F5F9",display:"flex",zIndex:50,boxShadow:"0 -4px 20px rgba(0,0,0,0.06)"}}>
+        {[{id:"slots",icon:"🗓",label:"Slots"},{id:"dashboard",icon:"📊",label:"Dashboard"},{id:"bookings",icon:"📋",label:"Bookings"}].map(t=>(
+          <button key={t.id} onClick={()=>setActiveTab(t.id)} style={{flex:1,padding:"10px 0 12px",border:"none",background:"transparent",display:"flex",flexDirection:"column",alignItems:"center",gap:2,cursor:"pointer"}}>
+            <span style={{fontSize:18}}>{t.icon}</span>
+            <span style={{fontSize:10,fontWeight:700,color:activeTab===t.id?"#0D9488":"#94A3B8"}}>{t.label}</span>
+            {activeTab===t.id&&<div style={{width:20,height:3,borderRadius:2,background:"#0D9488",marginTop:1}}/>}
+          </button>
+        ))}
+      </div>
+
+      {/* ── Main scroll area ── */}
+      <main style={{padding:"14px 14px 90px",maxWidth:700,margin:"0 auto"}}>
+
+        {/* Date strip */}
+        <div style={{display:"flex",gap:8,marginBottom:16,overflowX:"auto",paddingBottom:2}}>
+          {dates.map(d=>{
+            const ds=localSlots[d]||[];
+            const db=ds.filter(s=>s.status==="booked").length;
+            const sel=d===selectedDate;
+            const isToday=d===todayStr();
+            return(
+              <div key={d} onClick={()=>setSelectedDate(d)} style={{flexShrink:0,padding:"8px 10px",borderRadius:11,cursor:"pointer",background:sel?"#0D9488":"#fff",border:`1.5px solid ${sel?"#0D9488":"#E2E8F0"}`,boxShadow:sel?"0 4px 14px rgba(13,148,136,0.3)":"0 1px 3px rgba(0,0,0,0.05)",textAlign:"center",minWidth:58,transition:"all 0.2s"}}>
+                <div style={{fontSize:9,fontWeight:800,color:sel?"#99F6E4":"#94A3B8",letterSpacing:0.5}}>{isToday?"TODAY":fmtDateLabel(d).split(" ")[0].toUpperCase()}</div>
+                <div style={{fontSize:20,fontWeight:900,color:sel?"#fff":"#0F172A",lineHeight:1.1}}>{new Date(d+"T00:00:00").getDate()}</div>
+                <div style={{fontSize:9,color:sel?"#99F6E4":"#CBD5E1"}}>{new Date(d+"T00:00:00").toLocaleDateString("en-IN",{month:"short"})}</div>
+                {db>0&&<div style={{marginTop:3,background:sel?"rgba(255,255,255,0.2)":"#FEF3C7",borderRadius:8,fontSize:9,fontWeight:800,color:sel?"#fff":"#92400E",padding:"1px 5px"}}>{db}</div>}
+              </div>
+            );
+          })}
+        </div>
+
+        {/* ── SLOTS TAB ── */}
+        {activeTab==="slots"&&(
+          <div style={{animation:"fadeIn 0.2s ease"}}>
+            {loadingDate&&(
+              <div style={{display:"flex",alignItems:"center",gap:8,padding:"10px 14px",background:"#EFF6FF",borderRadius:10,marginBottom:14,fontSize:13,color:"#1D4ED8"}}>
+                <div className="spinner" style={{borderColor:"rgba(29,78,216,0.3)",borderTopColor:"#1D4ED8"}}/>
+                Syncing with Google Calendar…
+              </div>
+            )}
+            {!gcalReady&&(
+              <div onClick={()=>setShowGuide(true)} style={{display:"flex",alignItems:"center",gap:10,padding:"11px 14px",background:"#FFFBEB",border:"1px solid #FCD34D",borderRadius:11,marginBottom:14,cursor:"pointer"}}>
+                <span style={{fontSize:18}}>📅</span>
+                <div style={{flex:1}}>
+                  <div style={{fontSize:13,fontWeight:700,color:"#92400E"}}>Connect Google Calendar</div>
+                  <div style={{fontSize:11,color:"#B45309"}}>Tap to sync bookings & get reminders</div>
+                </div>
+                <span style={{fontSize:16,color:"#F59E0B"}}>›</span>
+              </div>
+            )}
+            {[{label:"☀️ Morning",list:morning,range:`${fmtTime(cfg.morningStart,0)} – ${fmtTime(cfg.morningEnd,0)}`},{label:"🌙 Evening",list:evening,range:`${fmtTime(cfg.eveningStart,0)} – ${fmtTime(cfg.eveningEnd,0)}`}].map(({label,list,range})=>(
+              <div key={label} style={{marginBottom:20}}>
+                <div style={{display:"flex",alignItems:"center",gap:8,marginBottom:10}}>
+                  <span style={{fontSize:13,fontWeight:700,color:"#334155"}}>{label}</span>
+                  <span style={{fontSize:11,color:"#CBD5E1"}}>{range}</span>
+                  <span style={{marginLeft:"auto",fontSize:12,color:"#0D9488",fontWeight:600}}>{list.filter(s=>s.status==="available"&&!(s.date===todayStr()&&slotMins(s)<currentMins)).length} free</span>
+                </div>
+                <div style={{display:"grid",gridTemplateColumns:"repeat(auto-fill,minmax(145px,1fr))",gap:9}}>
+                  {list.map(sl=><SlotCard key={sl.localId} slot={sl} onBook={setBookingSlot} onBlock={handleBlock} onCancel={handleCancel} isDoctor={mode==="doctor"} currentMins={currentMins} gcalReady={gcalReady} syncing={syncingSlot}/>)}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* ── DASHBOARD TAB ── */}
+        {activeTab==="dashboard"&&(
+          <div style={{display:"flex",flexDirection:"column",gap:14,animation:"fadeIn 0.2s ease"}}>
+            <div style={{background:"#fff",borderRadius:16,padding:20,boxShadow:"0 1px 4px rgba(0,0,0,0.06)"}}>
+              <div style={{fontSize:13,fontWeight:700,color:"#64748B",marginBottom:16}}>Today's Slot Overview · {fmtDateLabel(selectedDate)}</div>
+              <SlotArc slots={currentSlots}/>
+            </div>
+            {upcoming.length>0&&(
+              <div style={{background:"#fff",borderRadius:16,padding:20,boxShadow:"0 1px 4px rgba(0,0,0,0.06)"}}>
+                <div style={{fontSize:13,fontWeight:700,color:"#64748B",marginBottom:12}}>🔔 Upcoming Today</div>
+                {upcoming.map(s=>(
+                  <div key={s.localId} style={{display:"flex",alignItems:"center",gap:10,marginBottom:8,padding:"9px 13px",background:"#FFFBEB",borderRadius:9,border:"1px solid #FCD34D"}}>
+                    <span style={{fontSize:12,fontWeight:800,fontFamily:"monospace",color:"#92400E",width:62}}>{fmtTime(s.hour,s.minute)}</span>
+                    <div style={{flex:1}}>
+                      <div style={{fontSize:13,fontWeight:700,color:"#0F172A"}}>{s.patientName}</div>
+                      {s.patientPhone&&<div style={{fontSize:11,color:"#94A3B8"}}>{s.patientPhone}</div>}
+                    </div>
+                    {s.gcalEventId&&<span style={{fontSize:11,color:"#1a73e8"}} title="In Google Calendar">📅</span>}
+                  </div>
+                ))}
+              </div>
+            )}
+            <div style={{background:"#fff",borderRadius:16,padding:20,boxShadow:"0 1px 4px rgba(0,0,0,0.06)"}}>
+              <div style={{fontSize:13,fontWeight:700,color:"#64748B",marginBottom:16}}>7-Day Bookings</div>
+              <div style={{display:"flex",gap:6,alignItems:"flex-end",height:90}}>
+                {dates.map(d=>{
+                  const ds=localSlots[d]||[];
+                  const total=ds.length||(morning.length+evening.length)||1;
+                  const db=ds.filter(s=>s.status==="booked").length;
+                  const pct=db/total;
+                  const sel=d===selectedDate;
+                  return(
+                    <div key={d} onClick={()=>setSelectedDate(d)} style={{flex:1,display:"flex",flexDirection:"column",alignItems:"center",gap:3,cursor:"pointer"}}>
+                      {db>0&&<div style={{fontSize:10,color:"#64748B",fontWeight:700}}>{db}</div>}
+                      <div style={{flex:1,display:"flex",alignItems:"flex-end",width:"100%"}}>
+                        <div style={{width:"100%",borderRadius:5,background:sel?"#0D9488":pct>0.7?"#F59E0B":pct>0?"#99F6E4":"#E2E8F0",height:Math.max(4,pct*76),transition:"height 0.4s",minHeight:4}}/>
+                      </div>
+                      <div style={{fontSize:10,color:sel?"#0D9488":"#94A3B8",fontWeight:sel?700:400}}>{new Date(d+"T00:00:00").toLocaleDateString("en-IN",{weekday:"short"}).slice(0,2)}</div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+            <div style={{background:"#fff",borderRadius:16,padding:20,boxShadow:"0 1px 4px rgba(0,0,0,0.06)"}}>
+              <div style={{fontSize:13,fontWeight:700,color:"#64748B",marginBottom:4}}>Clinic Summary</div>
+              <div style={{fontSize:11,color:"#94A3B8",marginBottom:14}}>All time across 7 days</div>
+              {[{l:"Total Appointments",v:allBookings.length,c:"#0D9488"},{l:"Today's Bookings",v:booked.length,c:"#F59E0B"},{l:"Free Slots Today",v:available.length,c:"#6366F1"},{l:"Upcoming Today",v:upcoming.length,c:"#0EA5E9"}].map(({l,v,c})=>(
+                <div key={l} style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"10px 0",borderBottom:"1px solid #F8FAFC"}}>
+                  <span style={{fontSize:13,color:"#64748B"}}>{l}</span>
+                  <span style={{fontSize:20,fontWeight:900,color:c}}>{v}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* ── BOOKINGS TAB ── */}
+        {activeTab==="bookings"&&(
+          <div style={{animation:"fadeIn 0.2s ease"}}>
+            <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",marginBottom:14}}>
+              <div style={{fontSize:16,fontWeight:800,color:"#0F172A"}}>All Bookings <span style={{fontSize:13,color:"#94A3B8",fontWeight:500}}>({allBookings.length})</span></div>
+              {gcalReady&&<button onClick={()=>syncFromGcal(selectedDate)} style={{fontSize:12,padding:"6px 12px",borderRadius:9,border:"none",background:"#EFF6FF",color:"#1D4ED8",fontWeight:600}}>🔄 Sync</button>}
+            </div>
+            {allBookings.length===0?(
+              <div style={{background:"#fff",borderRadius:16,padding:48,textAlign:"center",boxShadow:"0 1px 4px rgba(0,0,0,0.06)"}}>
+                <div style={{fontSize:42,marginBottom:10}}>📭</div>
+                <div style={{fontSize:15,fontWeight:700,color:"#0F172A",marginBottom:4}}>No appointments yet</div>
+                <div style={{fontSize:13,color:"#94A3B8"}}>Go to Slots tab to book one</div>
+              </div>
+            ):allBookings.map(s=>{
+              const isPast=s.date<todayStr()||(s.date===todayStr()&&slotMins(s)<currentMins);
+              const isSyncing=syncingSlot===s.localId;
+              return(
+                <div key={s.localId} style={{background:isPast?"#F8FAFC":"#fff",borderRadius:13,padding:"13px 15px",display:"flex",alignItems:"center",gap:12,border:`1.5px solid ${isPast?"#F1F5F9":s.date===todayStr()?"#99F6E4":"#E2E8F0"}`,marginBottom:9,boxShadow:"0 1px 4px rgba(0,0,0,0.04)",opacity:isPast?0.65:1}}>
+                  <div style={{width:40,height:40,borderRadius:10,background:isPast?"#E2E8F0":"linear-gradient(135deg,#0D9488,#0F766E)",display:"flex",alignItems:"center",justifyContent:"center",fontSize:15,fontWeight:900,color:isPast?"#94A3B8":"#fff",flexShrink:0}}>
+                    {s.patientName[0]?.toUpperCase()||"?"}
+                  </div>
+                  <div style={{flex:1,minWidth:0}}>
+                    <div style={{fontSize:14,fontWeight:700,color:"#0F172A",whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}}>{s.patientName}</div>
+                    <div style={{fontSize:11,color:"#94A3B8"}}>{s.date} · {fmtTime(s.hour,s.minute)} · Slot #{s.slotNum}</div>
+                    {s.patientPhone&&<div style={{fontSize:11,color:"#64748B"}}>{s.patientPhone}</div>}
+                  </div>
+                  <div style={{display:"flex",flexDirection:"column",alignItems:"flex-end",gap:5}}>
+                    {s.gcalEventId&&<span style={{fontSize:10,color:"#1a73e8",background:"#EFF6FF",padding:"2px 6px",borderRadius:8,fontWeight:600}}>📅 GCal</span>}
+                    <span style={{fontSize:10,padding:"3px 8px",borderRadius:10,background:isPast?"#F1F5F9":"#F0FDFA",color:isPast?"#94A3B8":"#0D9488",fontWeight:700}}>{isPast?"Past":"Soon"}</span>
+                    {mode==="doctor"&&(
+                      <button onClick={()=>handleCancel(s)} disabled={isSyncing} style={{fontSize:11,padding:"4px 9px",borderRadius:7,border:"none",background:"#FEE2E2",color:"#DC2626",fontWeight:600}}>
+                        {isSyncing?"…":"Cancel"}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App/>);
+</script>
+</body>
+</html>
